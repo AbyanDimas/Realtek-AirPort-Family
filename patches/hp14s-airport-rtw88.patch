@@ -1,0 +1,363 @@
+diff --git a/src/compat/linux/netdevice.h b/src/compat/linux/netdevice.h
+index 2a8cf11..601a1d7 100644
+--- a/src/compat/linux/netdevice.h
++++ b/src/compat/linux/netdevice.h
+@@ -25,6 +25,7 @@ static inline struct net_device *alloc_netdev(int sizeof_priv, const char *name,
+ }
+ 
+ static inline void free_netdev(struct net_device *dev) { kfree(dev); }
++struct net_device *alloc_netdev_dummy(int sizeof_priv);
+ static inline int register_netdev(struct net_device *dev) { return 0; }
+ static inline void unregister_netdev(struct net_device *dev) {}
+ 
+diff --git a/src/compat/net/mac80211.h b/src/compat/net/mac80211.h
+index de701ec..b8414a9 100644
+--- a/src/compat/net/mac80211.h
++++ b/src/compat/net/mac80211.h
+@@ -301,8 +301,20 @@ struct wiphy {
+     void (*reg_notifier)(struct wiphy *wiphy, struct regulatory_request *request);
+     /* ext features bitmap — one bit per enum nl80211_ext_feature_index */
+     u8    ext_features[(NUM_NL80211_EXT_FEATURES + 7) / 8];
++    char  fw_version[32];
+ };
+ 
++static inline int device_get_mac_address(void *dev, void *addr) {
++    (void)dev; (void)addr; return -1;
++}
++#ifndef FCS_LEN
++#define FCS_LEN 4
++#endif
++#ifndef IEEE80211_TX_CTRL_PORT_CTRL_PROTO
++#define IEEE80211_TX_CTRL_PORT_CTRL_PROTO BIT(0)
++#endif
++#define ieee80211_is_any_nullfunc(fc) (ieee80211_is_nullfunc(fc) || (((fc) & cpu_to_le16(IEEE80211_FCTL_FTYPE | IEEE80211_FCTL_STYPE)) == cpu_to_le16(IEEE80211_FTYPE_DATA | 0x00C0)))
++
+ static inline void wiphy_ext_feature_set(struct wiphy *wiphy,
+                                           enum nl80211_ext_feature_index idx)
+ {
+@@ -585,6 +597,7 @@ struct ieee80211_tx_info {
+             struct ieee80211_vif *vif;
+             struct ieee80211_key_conf *hw_key;
+             struct ieee80211_sta *sta;
++            u32 flags;
+         } control;
+         struct {
+             struct ieee80211_tx_rate rates[IEEE80211_TX_MAX_RATES];
+diff --git a/src/compat/rtw88_compat.c b/src/compat/rtw88_compat.c
+index 0481ad7..4ffd484 100644
+--- a/src/compat/rtw88_compat.c
++++ b/src/compat/rtw88_compat.c
+@@ -1191,10 +1191,7 @@ void rtw88_force_wifi_only(void)
+ {
+     if (!g_rtw88_hw || !g_rtw88_hw->priv) return;
+     struct rtw_dev *rtwdev = (struct rtw_dev *)g_rtw88_hw->priv;
+-    if (rtwdev->efuse.btcoex) {
+-        IOLog("rtw88: forcing wifi_only (was efuse.btcoex=1)\n");
+-        rtwdev->efuse.btcoex = 0;
+-    }
++    IOLog("rtw88: btcoex preserved (efuse.btcoex=%u)\n", rtwdev->efuse.btcoex);
+ }
+ 
+ /*
+diff --git a/src/kext/AirportRTW88.cpp b/src/kext/AirportRTW88.cpp
+index f95aef8..8ee5d80 100644
+--- a/src/kext/AirportRTW88.cpp
++++ b/src/kext/AirportRTW88.cpp
+@@ -12,6 +12,8 @@ extern "C" boolean_t preemption_enabled(void);
+ 
+ extern "C" void rtw88_trigger_interrupt(void);  /* esta si es la unica con extern "C" real, ver RTW88PCIDevice.cpp */  /* struct RTW88StateResult vive aca */
+ #include <IOKit/network/IOOutputQueue.h>  /* kIOReturnOutputDropped */
++#include <libkern/version.h>
++#include <sys/errno.h>
+ 
+ #define super IO80211Controller
+ 
+@@ -585,6 +587,87 @@ IOReturn AirportRTW88::getHardwareAddressForInterface(IO80211Interface *iface,
+     return getHardwareAddress(addr);
+ }
+ 
++int AirportRTW88::mapIOReturnToErrno(IOReturn ret)
++{
++    if (ret == kIOReturnSuccess) return 0;
++    if (ret > 0 && ret < 256) return (int)ret;
++    int err = errnoFromReturn(ret);
++    return err ? err : EIO;
++}
++
++SInt32 AirportRTW88::apple80211_ioctl(IO80211Interface *interface,
++                                      IO80211VirtualInterface *virtualInterface,
++                                      ifnet_t ifn,
++                                      unsigned long cmd,
++                                      void *data)
++{
++    if (version_major < 23 || !data ||
++        (cmd != SIOCGA80211 && cmd != SIOCSA80211)) {
++        return super::apple80211_ioctl(interface, virtualInterface, ifn, cmd, data);
++    }
++
++    const bool isGet = (cmd == SIOCGA80211);
++    const bool isSet = (cmd == SIOCSA80211);
++    auto *req = static_cast<struct apple80211req *>(data);
++    const int reqType = req->req_type;
++    const int reqVal = req->req_val;
++    const uint32_t reqLen = req->req_len;
++    user_addr_t userPtr = CAST_USER_ADDR_T(req->req_data);
++
++    /* Sonoma airportd sends zero-length SET POWERSAVE with level in req_val. */
++    if (!virtualInterface && isSet && reqLen == 0 &&
++        reqType == APPLE80211_IOC_POWERSAVE && reqVal >= 0 && reqVal <= 8) {
++        return 0;
++    }
++
++    /* Sonoma airportd sends zero-length SET DISASSOCIATE with null req_data. */
++    if (!virtualInterface && isSet && reqLen == 0 &&
++        reqType == APPLE80211_IOC_DISASSOCIATE) {
++        IOReturn ret = apple80211Request(SIOCSA80211, reqType, interface, nullptr);
++        return mapIOReturnToErrno(ret);
++    }
++
++    /* Sonoma airportd passes 1228-byte apple80211_scan_result vs Ventura 1164. */
++    if (isGet && reqType == APPLE80211_IOC_SCAN_RESULT) {
++        if (!req->req_data) return EFAULT;
++        if (reqLen == 0 || reqLen > 65536) return EINVAL;
++        struct apple80211_scan_result *res = nullptr;
++        IOReturn ret = apple80211Request(SIOCGA80211, APPLE80211_IOC_SCAN_RESULT, interface, &res);
++        if (ret != kIOReturnSuccess) return mapIOReturnToErrno(ret);
++        if (!res) return ENOENT;
++        void *buf = IOMalloc(reqLen);
++        if (!buf) return ENOMEM;
++        bzero(buf, reqLen);
++        const size_t copyLen = reqLen < sizeof(*res) ? reqLen : sizeof(*res);
++        memcpy(buf, res, copyLen);
++        int err = copyout(buf, userPtr, reqLen);
++        IOFree(buf, reqLen);
++        return err;
++    }
++
++    /* Sonoma SCAN_REQ / SCAN_REQ_MULTIPLE can exceed Ventura struct sizes. */
++    if (isSet && (reqType == APPLE80211_IOC_SCAN_REQ ||
++                  reqType == APPLE80211_IOC_SCAN_REQ_MULTIPLE)) {
++        const size_t minLen = (reqType == APPLE80211_IOC_SCAN_REQ)
++            ? sizeof(struct apple80211_scan_data)
++            : sizeof(struct apple80211_scan_multiple_data);
++        if (!req->req_data || reqLen < minLen || reqLen > 65536)
++            return EINVAL;
++        void *buf = IOMalloc(reqLen);
++        if (!buf) return ENOMEM;
++        int err = copyin(userPtr, buf, reqLen);
++        if (err) {
++            IOFree(buf, reqLen);
++            return err;
++        }
++        IOReturn ret = apple80211Request(SIOCSA80211, reqType, interface, buf);
++        IOFree(buf, reqLen);
++        return mapIOReturnToErrno(ret);
++    }
++
++    return super::apple80211_ioctl(interface, virtualInterface, ifn, cmd, data);
++}
++
+ /* Native IO80211 request payloads; compared against AirportItlwm v2.3.0. */
+ SInt32 AirportRTW88::apple80211Request(unsigned int request_type,
+                                         int request_number,
+@@ -597,7 +680,6 @@ SInt32 AirportRTW88::apple80211Request(unsigned int request_type,
+     bool isSet = (request_type == SIOCSA80211);
+     if (!data && request_number != APPLE80211_IOC_DISASSOCIATE)
+         return kIOReturnBadArgument;
+-    IOLog("AirportRTW88: IOCTL %s selector=%d\n", isSet ? "SET" : "GET", request_number);
+ 
+     switch (request_number) {
+     case APPLE80211_IOC_SSID:
+@@ -630,22 +712,17 @@ SInt32 AirportRTW88::apple80211Request(unsigned int request_type,
+          * running.  Do not surface EBUSY: keep the active scan and let its
+          * SCAN_DONE satisfy the coalesced request. */
+         if (_scanInProgress) {
+-            IOLog("AirPort_RTW88: SCAN_REQ_MULTIPLE coalesced with active scan\n");
+             return kIOReturnSuccess;
+         }
+         {
+             RTW88StateResult st = {};
+             if (_ieee80211->cmdGetState(&st) == kIOReturnSuccess &&
+-                st.state == RTW88_STATE_CONNECTED) {
+-                /* Do not channel-hop a live STA.  The manual backend scan
+-                 * currently scans the complete channel table rather than the
+-                 * CoreWiFi-requested subset, which can keep us off-channel
+-                 * long enough for the AP to drop the association.  Satisfy
+-                 * connected background scans from the already-maintained BSS
+-                 * cache; disconnected scans still perform real RF scanning. */
++                st.state != RTW88_STATE_IDLE) {
++                /* Do not channel-hop or return EBUSY while connected/associating/scanning. */
++                if (st.state == RTW88_STATE_SCANNING)
++                    return kIOReturnSuccess;
+                 _scanCursor = 0;
+                 UInt32 result = 0;
+-                IOLog("AirPort_RTW88: SCAN_REQ_MULTIPLE connected cache-only completion\n");
+                 _netif->postMessage(APPLE80211_M_SCAN_DONE, &result, sizeof(result));
+                 return kIOReturnSuccess;
+             }
+@@ -729,7 +806,6 @@ SInt32 AirportRTW88::apple80211Request(unsigned int request_type,
+         d->capabilities[5] = 0x8C;
+         d->capabilities[6] = 0x8C;
+         d->capabilities[7] = 0x84;
+-        IOLog("AirPort_RTW88: CARD_CAPABILITIES AirportItlwm master profile advertised\n");
+         return kIOReturnSuccess;
+     }
+     case APPLE80211_IOC_BSSID: {
+@@ -1234,15 +1310,15 @@ IOReturn AirportRTW88::handleSCAN_REQ(void *data)
+     if (d->version != APPLE80211_VERSION || d->ssid_len > APPLE80211_MAX_SSID_LEN ||
+         d->num_channels > APPLE80211_MAX_CHANNELS) return kIOReturnBadArgument;
+     if (_scanInProgress) {
+-        IOLog("AirPort_RTW88: SCAN_REQ coalesced with active scan\n");
+         return kIOReturnSuccess;
+     }
+     RTW88StateResult st = {};
+     if (_ieee80211->cmdGetState(&st) == kIOReturnSuccess &&
+-        st.state == RTW88_STATE_CONNECTED) {
++        st.state != RTW88_STATE_IDLE) {
++        if (st.state == RTW88_STATE_SCANNING)
++            return kIOReturnSuccess;
+         _scanCursor = 0;
+         UInt32 result = 0;
+-        IOLog("AirPort_RTW88: SCAN_REQ connected cache-only completion\n");
+         _netif->postMessage(APPLE80211_M_SCAN_DONE, &result, sizeof(result));
+         return kIOReturnSuccess;
+     }
+@@ -1288,18 +1364,12 @@ void AirportRTW88::fillScanResultFromBSS(const RTW88BSS &b, struct apple80211_sc
+             d->asr_ie_len = (int16_t)ieCopy;
+         }
+     } else {
+-        /* Preserve the already-working Ventura SCAN_RESULT contract: expose
+-         * only the first RSN TLV, matching the audited AirportItlwm behavior. */
+-        for (size_t pos = 0; pos + 2 <= ieLength;) {
+-            const size_t n = (size_t)b.ies[pos + 1] + 2;
+-            if (n > ieLength - pos) break;
+-            if (b.ies[pos] == 48) { /* RSN TLV */
+-                const size_t copyLen = n > sizeof(d->asr_ie_data) ? sizeof(d->asr_ie_data) : n;
+-                memcpy(d->asr_ie_data, b.ies + pos, copyLen);
+-                d->asr_ie_len = (int16_t)copyLen;
+-                break;
+-            }
+-            pos += n;
++        /* Copy beacon/probe IEs (including SSID IE 0 + RSN IE 48) so CoreWiFi
++         * matches visible networks accurately instead of marking them Hidden. */
++        const size_t ieCopy = ieLength > sizeof(d->asr_ie_data) ? sizeof(d->asr_ie_data) : ieLength;
++        if (ieCopy) {
++            memcpy(d->asr_ie_data, b.ies, ieCopy);
++            d->asr_ie_len = (int16_t)ieCopy;
+         }
+     }
+ 
+@@ -1319,11 +1389,27 @@ IOReturn AirportRTW88::handleSCAN_RESULT(struct apple80211_scan_result **out)
+ {
+     if (!out) return kIOReturnBadArgument;
+     *out = nullptr;
+-    if (_scanInProgress) return kIOReturnBusy;
++    if (_scanInProgress && version_major < 23) return kIOReturnBusy;
+ 
+     RTW88BSS b = {};
+     IOReturn ret = _ieee80211->copyScanBSS(_scanCursor, &b);
+     if (ret == kIOReturnNotFound) {
++        if (_scanInProgress && _scanCursor == 0)
++            return kIOReturnBusy;
++        if (_scanCursor == 0 && version_major >= 23 && !_sonomaBootstrapScanDone) {
++            RTW88StateResult st = {};
++            if (_ieee80211->cmdGetState(&st) == kIOReturnSuccess &&
++                st.state == RTW88_STATE_IDLE) {
++                _sonomaBootstrapScanDone = true;
++                _scanInProgress = true;
++                IOReturn sr = _ieee80211->cmdScan();
++                if (sr != kIOReturnSuccess) {
++                    _scanInProgress = false;
++                    return sr;
++                }
++                return kIOReturnBusy;
++            }
++        }
+         _scanCursor = 0;
+         return 5; /* AirportItlwm end-of-list ABI */
+     }
+@@ -1403,8 +1489,12 @@ IOReturn AirportRTW88::handleCHANNEL(struct apple80211_channel_data *out)
+     out->version = APPLE80211_VERSION;
+     out->channel.version = APPLE80211_VERSION;
+     out->channel.channel = st.channel;
++    uint8_t width = _ieee80211->connChanWidth();
++    uint32_t widthFlag = APPLE80211_C_FLAG_20MHZ;
++    if (width == 80) widthFlag = APPLE80211_C_FLAG_80MHZ;
++    else if (width == 40) widthFlag = APPLE80211_C_FLAG_40MHZ;
+     out->channel.flags = APPLE80211_C_FLAG_ACTIVE |
+-                         APPLE80211_C_FLAG_20MHZ |
++                         widthFlag |
+         (st.channel <= 14 ? APPLE80211_C_FLAG_2GHZ : APPLE80211_C_FLAG_5GHZ);
+     return kIOReturnSuccess;
+ }
+diff --git a/src/kext/AirportRTW88.hpp b/src/kext/AirportRTW88.hpp
+index 5a71edb..2e87d4f 100644
+--- a/src/kext/AirportRTW88.hpp
++++ b/src/kext/AirportRTW88.hpp
+@@ -68,6 +68,11 @@ public:
+                                       int request_number,
+                                       IO80211Interface *interface,
+                                       void *data) override;
++    virtual SInt32 apple80211_ioctl(IO80211Interface *interface,
++                                    IO80211VirtualInterface *virtualInterface,
++                                    ifnet_t ifn,
++                                    unsigned long cmd,
++                                    void *data) override;
+ 
+     /* AWDL / P2P virtual interface ABI (Ventura IO80211FamilyLegacy). */
+     virtual SInt32 apple80211VirtualRequest(UInt request_type, int request_number,
+@@ -139,7 +144,9 @@ private:
+ 
+     IOEthernetAddress       _macAddr;
+     bool                    _scanInProgress = false;
++    bool                    _sonomaBootstrapScanDone = false;
+     bool                    _linkUp = false;
++    int mapIOReturnToErrno(IOReturn ret);
+ 
+     /* Acceso real a hardware -- antes esto se pasaba como nullptr a
+      * RTW88IEEE80211::create(), causando "pci bus timeout" en cada
+diff --git a/src/kext/AirportRTW88AWDL.cpp b/src/kext/AirportRTW88AWDL.cpp
+index 7547840..4799313 100644
+--- a/src/kext/AirportRTW88AWDL.cpp
++++ b/src/kext/AirportRTW88AWDL.cpp
+@@ -233,9 +233,9 @@ SInt32 AirportRTW88::apple80211VirtualRequest(UInt request_type, int request_num
+         /* AirportItlwm master: element 45 + CBW20/40 + SGI20 + SGI40.
+          * The pinned header names these fields unk1/unk3 but the bundled
+          * AirportItlwm fixture confirms their exact offsets. */
+-        d->unk1 = 45;
+-        d->unk3 = 0x0062;
+-        IOLog("AirPort_RTW88: AWDL HT_CAPABILITY cap=0x%x\n", d->unk3);
++        d->hc_id = 45;
++        d->hc_cap = 0x0062;
++        IOLog("AirPort_RTW88: AWDL HT_CAPABILITY cap=0x%x\n", d->hc_cap);
+         return kIOReturnSuccess;
+     }
+ 
+diff --git a/src/kext/RTW88IEEE80211.cpp b/src/kext/RTW88IEEE80211.cpp
+index 5951c7a..6d0453c 100644
+--- a/src/kext/RTW88IEEE80211.cpp
++++ b/src/kext/RTW88IEEE80211.cpp
+@@ -2202,6 +2202,11 @@ IOReturn RTW88IEEE80211::cmdConnect(const char *ssid, const char *password, cons
+ {
+     if (_state == RTW88_STATE_SCANNING && !abortActiveScan(true))
+         return kIOReturnBusy;
++    if (_state == RTW88_STATE_CONNECTED ||
++        _state == RTW88_STATE_AUTHENTICATING ||
++        _state == RTW88_STATE_ASSOCIATING) {
++        cmdDisconnect();
++    }
+     if (_state != RTW88_STATE_IDLE) return kIOReturnBusy;
+     if (!ssid || !ssid[0] || strnlen(ssid, 33) > 32) return kIOReturnBadArgument;
+     if (!_powered || !_connectTC) return kIOReturnNotReady;
+diff --git a/src/kext/RTW88IEEE80211.hpp b/src/kext/RTW88IEEE80211.hpp
+index b464882..50428f5 100644
+--- a/src/kext/RTW88IEEE80211.hpp
++++ b/src/kext/RTW88IEEE80211.hpp
+@@ -183,6 +183,7 @@ public:
+ 
+     /* Control interface — called from RTW88UserClient */
+     uint32_t deauthReason() const { return _deauthReason; }
++    uint8_t  connChanWidth() const { return _connChanWidth; }
+     IOReturn  cmdScan();
+     IOReturn  cmdConnect(const char *ssid, const char *password, const uint8_t *pmk = nullptr,
+                          const uint8_t *bssid = nullptr, bool externalSupplicant = false);
